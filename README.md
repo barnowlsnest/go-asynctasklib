@@ -940,7 +940,7 @@ embed it and override only the hooks they care about.
 
 - `WithBackend(b Backend)` — custom ordered-storage backend (defaults to in-memory). When set, `WithMode` is ignored — ordering belongs to the backend
 - `WithMode(m Mode)` — `ModePriority` or `ModeFIFO` for the default in-memory backend
-- `WithDeadLetter(dl DeadLetter)` — custom dead-letter store (defaults to in-memory). If `dl` also implements `LeaseMover` and `MovesFrom` reports true for the queue's backend, exhausted leases are dead-lettered with one atomic `MoveLease` instead of `Add` followed by `Backend.Nack(token, false)`
+- `WithDeadLetter(dl DeadLetter)` — custom dead-letter store (defaults to in-memory). If `dl` also implements `LeaseMover` and `MovesFrom` reports true for the queue's backend, exhausted leases are dead-lettered with one atomic `MoveLease` instead of `Add` followed by `Backend.Nack(token, false)`. If `dl` implements `EntryRemover`, `Redrive` removes only the entry it re-enqueued
 - `WithMaxAttempts(n int)` — deliveries allowed before a task is dead-lettered (default 3)
 - `WithVisibilityTimeout(d time.Duration)` — how long a claimed task stays invisible before its lease expires (default 30s)
 - `WithReapInterval(d time.Duration)` — how often expired leases are swept (default 5s)
@@ -951,7 +951,7 @@ embed it and override only the hooks they care about.
 - `Enqueue(ctx, task Task) error` — store a task for ordered delivery
 - `Dequeue(ctx, timeout time.Duration) (*Claim, error)` — block until a task can be claimed or `timeout` elapses; returns `ErrQueueEmpty` on timeout, `ErrQueueClosed` after `Close`, or `ctx.Err()` on cancellation
 - `Stream(ctx, timeout time.Duration, buffer int) (*yielder.Yielder[*Claim], error)` — stream claims into a yielder; the caller controls the stream's lifetime through `ctx`
-- `Redrive(ctx, id uint64) error` — move a dead-lettered task back onto the queue; returns `ErrLeaseNotFound` if the DLQ has no such task
+- `Redrive(ctx, id uint64) error` — move a dead-lettered task back onto the queue; returns `ErrLeaseNotFound` if the DLQ has no such task. With an `EntryRemover` store only the re-enqueued entry is removed; otherwise `Remove(id)` is used, and a death of the task between the enqueue and the removal deletes that newer entry too
 - `DeadLetterLen(ctx) (int, error)` — number of dead-lettered tasks
 - `Close(ctx) error` — stop the reaper and wait for it to exit; idempotent
 
@@ -1018,6 +1018,12 @@ type LeaseMover interface {
     MoveLease(ctx context.Context, lease Lease, reason error) error
 }
 
+// Optional DeadLetter extension. RemoveEntry deletes entry only while it is
+// still the stored entry for its task ID; Redrive uses it instead of Remove.
+type EntryRemover interface {
+    RemoveEntry(ctx context.Context, entry DeadTask) error
+}
+
 type Lease interface {
     Token() string
     Task() Task
@@ -1026,7 +1032,7 @@ type Lease interface {
 }
 ```
 
-`NewMemoryBackend(mode Mode)` and `NewMemoryDeadLetter()` are the in-memory defaults.
+`NewMemoryBackend(mode Mode)` and `NewMemoryDeadLetter()` are the in-memory defaults. `MemoryDeadLetter` implements `EntryRemover`, matching entries by task ID and `DeadAt`, which it keeps strictly later for each newer death of the same ID.
 
 **Errors:**
 
