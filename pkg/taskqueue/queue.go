@@ -314,7 +314,10 @@ func (q *Queue) Stream(ctx context.Context, timeout time.Duration, buffer int) (
 }
 
 // Redrive moves a dead-lettered task back onto the queue, identified by task
-// ID. Returns ErrLeaseNotFound when the DLQ has no such task.
+// ID. Returns ErrLeaseNotFound when the DLQ has no such task. When the
+// DeadLetter implements EntryRemover, only the entry that was re-enqueued is
+// removed; otherwise Remove(id) is used, and a death of the re-enqueued task
+// between the enqueue and the removal deletes that newer entry too.
 func (q *Queue) Redrive(ctx context.Context, id uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -327,10 +330,10 @@ func (q *Queue) Redrive(ctx context.Context, id uint64) error {
 	if err != nil {
 		return err
 	}
-	var target Task
-	for _, entry := range dead {
-		if entry.Task.ID() == id {
-			target = entry.Task
+	var target *DeadTask
+	for i := range dead {
+		if dead[i].Task.ID() == id {
+			target = &dead[i]
 			break
 		}
 	}
@@ -338,10 +341,13 @@ func (q *Queue) Redrive(ctx context.Context, id uint64) error {
 		return ErrLeaseNotFound
 	}
 
-	if err := q.backend.Enqueue(ctx, target); err != nil {
+	if err := q.backend.Enqueue(ctx, target.Task); err != nil {
 		return err
 	}
-	q.events.OnEnqueue(target)
+	q.events.OnEnqueue(target.Task)
+	if remover, ok := q.deadLetter.(EntryRemover); ok {
+		return remover.RemoveEntry(ctx, *target)
+	}
 	return q.deadLetter.Remove(ctx, id)
 }
 

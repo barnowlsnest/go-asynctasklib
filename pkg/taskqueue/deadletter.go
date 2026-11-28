@@ -40,15 +40,31 @@ type LeaseMover interface {
 	MoveLease(ctx context.Context, lease Lease, reason error) error
 }
 
-// MemoryDeadLetter is the default in-memory DeadLetter, keyed by task ID.
+// EntryRemover is an optional DeadLetter extension that removes one listed
+// entry instead of whatever entry currently holds its task ID. When the
+// DeadLetter given to New implements EntryRemover, Redrive calls RemoveEntry
+// with the entry it re-enqueued instead of Remove(id), so an entry written by
+// a newer death of the same task, after the re-enqueue, is kept.
+type EntryRemover interface {
+	// RemoveEntry deletes entry only while it is still the stored entry for
+	// its task ID. A missing or newer entry is left as it is and is not an
+	// error.
+	RemoveEntry(ctx context.Context, entry DeadTask) error
+}
+
+// MemoryDeadLetter is the default in-memory DeadLetter, keyed by task ID. It
+// implements EntryRemover, matching entries by task ID and DeadAt.
 type MemoryDeadLetter struct {
 	mu    sync.Mutex
 	tasks map[uint64]DeadTask
+	now   func() time.Time
 }
+
+var _ EntryRemover = (*MemoryDeadLetter)(nil)
 
 // NewMemoryDeadLetter returns an empty in-memory dead-letter queue.
 func NewMemoryDeadLetter() *MemoryDeadLetter {
-	return &MemoryDeadLetter{tasks: make(map[uint64]DeadTask)}
+	return &MemoryDeadLetter{tasks: make(map[uint64]DeadTask), now: time.Now}
 }
 
 func (d *MemoryDeadLetter) Add(ctx context.Context, task Task, reason error) error {
@@ -60,10 +76,14 @@ func (d *MemoryDeadLetter) Add(ctx context.Context, task Task, reason error) err
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	deadAt := d.now().UTC()
+	if prev, exists := d.tasks[task.ID()]; exists && !deadAt.After(prev.DeadAt) {
+		deadAt = prev.DeadAt.Add(time.Nanosecond)
+	}
 	d.tasks[task.ID()] = DeadTask{
 		Task:   task,
 		Reason: reason,
-		DeadAt: time.Now().UTC(),
+		DeadAt: deadAt,
 	}
 	return nil
 }
@@ -91,6 +111,25 @@ func (d *MemoryDeadLetter) Remove(ctx context.Context, id uint64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.tasks, id)
+	return nil
+}
+
+// RemoveEntry deletes entry while it is still the stored entry for its task ID,
+// compared by DeadAt. Add keeps DeadAt strictly later for each newer death of
+// the same ID, so a newer entry never matches an older listed one.
+func (d *MemoryDeadLetter) RemoveEntry(ctx context.Context, entry DeadTask) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if entry.Task == nil {
+		return ErrTaskNil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	id := entry.Task.ID()
+	if stored, exists := d.tasks[id]; exists && stored.DeadAt.Equal(entry.DeadAt) {
+		delete(d.tasks, id)
+	}
 	return nil
 }
 
